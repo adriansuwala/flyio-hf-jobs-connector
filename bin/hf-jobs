@@ -1,0 +1,1063 @@
+#!/usr/bin/env python3
+"""Agent-friendly CLI for Hugging Face Jobs through a Fly.io Sprites connector.
+
+The connector stores the Hugging Face token in the Fly.io organization and
+injects it at the Sprites gateway. This tool never needs or reads a Hub token.
+It discovers the connector from the Sprites gateway list and calls only the
+paths allowed by the connector policy.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any
+
+CONNECTOR_NAME = "huggingface-jobs"
+GATEWAY_LIST_URLS = (
+    "http://sprite.internal/v1/gateway/list",
+    "https://api.sprites.dev/v1/gateway/list",
+)
+TERMINAL_STAGES = {"COMPLETED", "CANCELED", "ERROR", "DELETED"}
+ACTIVE_STAGES = {"RUNNING", "SCHEDULING", "UPDATING"}
+SPACE_IMAGE_PREFIXES = (
+    "https://huggingface.co/spaces/",
+    "https://hf.co/spaces/",
+    "huggingface.co/spaces/",
+    "hf.co/spaces/",
+)
+
+
+class CliError(Exception):
+    pass
+
+
+def jdump(value: Any) -> None:
+    print(json.dumps(value, indent=2, ensure_ascii=False))
+
+
+def parse_kv(items: list[str] | None, what: str) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for item in items or []:
+        if "=" not in item:
+            raise CliError(f"Invalid {what} '{item}': expected key=value")
+        key, value = item.split("=", 1)
+        if not key:
+            raise CliError(f"Invalid {what} '{item}': empty key")
+        result[key] = value
+    return result
+
+
+def parse_duration_seconds(value: str) -> int:
+    text = value.strip().lower()
+    if not text:
+        raise CliError("timeout must not be empty")
+    factors = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+    if text[-1] in factors:
+        try:
+            number = float(text[:-1])
+        except ValueError as exc:
+            raise CliError(f"Invalid timeout '{value}'") from exc
+        if number < 0:
+            raise CliError("timeout must be non-negative")
+        return int(number * factors[text[-1]])
+    try:
+        number = int(float(text))
+    except ValueError as exc:
+        raise CliError(f"Invalid timeout '{value}'") from exc
+    if number < 0:
+        raise CliError("timeout must be non-negative")
+    return number
+
+
+def parse_volume(value: str) -> dict[str, Any]:
+    # TYPE:SOURCE:MOUNT_PATH[:ro]
+    parts = value.split(":")
+    if len(parts) < 3:
+        raise CliError(
+            f"Invalid volume '{value}': expected TYPE:SOURCE:MOUNT_PATH[:ro]"
+        )
+    vtype, source, mount = parts[0], parts[1], parts[2]
+    if vtype not in ("bucket", "model", "dataset", "space"):
+        raise CliError(f"Invalid volume type '{vtype}'")
+    if not source:
+        raise CliError(f"Invalid volume '{value}': empty source")
+    if not mount.startswith("/"):
+        raise CliError(f"Invalid volume '{value}': mount path must start with /")
+    volume: dict[str, Any] = {"type": vtype, "source": source, "mountPath": mount}
+    if len(parts) > 3:
+        opts = parts[3].split(",")
+        for opt in opts:
+            if opt == "ro":
+                volume["readOnly"] = True
+            elif opt == "rw":
+                volume["readOnly"] = False
+            elif opt:
+                raise CliError(f"Invalid volume option '{opt}' in '{value}'")
+    return volume
+
+
+def discover_gateway(explicit: str | None) -> str:
+    if explicit:
+        return explicit.rstrip("/")
+    env_gateway = os.environ.get("HF_JOBS_GATEWAY")
+    if env_gateway:
+        return env_gateway.rstrip("/")
+
+    errors: list[str] = []
+    restricted_seen: list[dict[str, Any]] = []
+    for list_url in GATEWAY_LIST_URLS:
+        try:
+            req = urllib.request.Request(list_url, headers={"Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:  # gateway list is optional discovery
+            errors.append(f"{list_url}: {exc}")
+            continue
+
+        for connection in payload.get("connections", []) or []:
+            if _is_hf_jobs_connection(connection):
+                base = connection.get("gateway_base_url")
+                if base:
+                    return base.rstrip("/")
+        restricted_seen.extend(payload.get("restricted", []) or [])
+
+    for connection in restricted_seen:
+        if _is_hf_jobs_connection(connection):
+            manage_url = connection.get("manage_url")
+            reason = connection.get("access_reason") or "the access policy denies this sprite"
+            hint = f" Ask an organization admin to grant this sprite access"
+            if manage_url:
+                hint += f" ({manage_url})."
+            raise CliError(
+                f"The '{CONNECTOR_NAME}' connector exists but this sprite may not use it: "
+                f"{reason}.{hint}"
+            )
+
+    detail = "; ".join(errors) if errors else "no matching connection in /v1/gateway/list"
+    raise CliError(
+        f"Could not find the '{CONNECTOR_NAME}' connector in this sprite ({detail}). "
+        "Run `sprite-env connectors find 'hf jobs'` or set HF_JOBS_GATEWAY to a "
+        "gateway_base_url."
+    )
+
+
+def _is_hf_jobs_connection(connection: dict[str, Any]) -> bool:
+    if connection.get("provider") != "custom_api":
+        return False
+    info = connection.get("provider_info") or {}
+    names = [
+        str(connection.get("provider_account_id") or ""),
+        str(connection.get("provider_account_name") or ""),
+        str(connection.get("display_name") or ""),
+    ]
+    blob = " ".join(names + [str(info.get("description") or "")]).lower()
+    base = str(info.get("base_api_url") or "").lower()
+    if any("huggingface" in name.lower() or "hf-jobs" in name.lower() for name in names):
+        if "job" in blob or "huggingface.co" in base:
+            return True
+    return "huggingface.co" in base and "jobs" in blob
+
+
+class Gateway:
+    def __init__(self, base: str) -> None:
+        self.base = base.rstrip("/")
+
+    def build_url(
+        self,
+        path: str,
+        params: list[tuple[str, Any]] | None = None,
+    ) -> str:
+        if not path.startswith("/"):
+            path = "/" + path
+        url = self.base + path
+        if params:
+            query = urllib.parse.urlencode(
+                [(k, v) for k, v in params if v is not None], doseq=True
+            )
+            if query:
+                url += "?" + query
+        return url
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: Any = None,
+        params: list[tuple[str, Any]] | None = None,
+        timeout: float = 30.0,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[Any, Any]:
+        url = self.build_url(path, params)
+        data = None
+        request_headers = {"Accept": "application/json"}
+        if headers:
+            request_headers.update(headers)
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            request_headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, headers=request_headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+                response_headers = resp.headers
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            raise CliError(_format_http_error(exc.code, raw)) from exc
+        except urllib.error.URLError as exc:
+            raise CliError(f"Gateway request failed for {path}: {exc.reason}") from exc
+        if not raw:
+            return None, response_headers
+        try:
+            return json.loads(raw.decode("utf-8")), response_headers
+        except json.JSONDecodeError as exc:
+            preview = raw[:300].decode("utf-8", "replace")
+            raise CliError(f"Expected JSON from {path}, got: {preview}") from exc
+
+    def get_json(
+        self,
+        path: str,
+        *,
+        params: list[tuple[str, Any]] | None = None,
+        timeout: float = 30.0,
+    ) -> Any:
+        data, _ = self.request("GET", path, params=params, timeout=timeout)
+        return data
+
+
+def _format_http_error(status: int, raw: bytes) -> str:
+    text = raw.decode("utf-8", "replace").strip()
+    message = text
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            message = parsed.get("error") or parsed.get("message") or text
+            if parsed.get("error") and parsed.get("message"):
+                message = f"{parsed['error']}: {parsed['message']}"
+    except Exception:
+        pass
+    suffix = f": {message}" if message else ""
+    return f"HTTP {status}{suffix}"
+
+
+def get_namespace(gw: Gateway, explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    env_ns = os.environ.get("HF_JOBS_NAMESPACE")
+    if env_ns:
+        return env_ns
+    who = gw.get_json("/api/whoami-v2")
+    name = who.get("name") if isinstance(who, dict) else None
+    if not name:
+        raise CliError("Could not determine Hugging Face namespace from /api/whoami-v2")
+    return str(name)
+
+
+def quote_seg(value: str) -> str:
+    return urllib.parse.quote(value, safe="")
+
+
+def parse_job_ref(ref: str, default_namespace: str) -> tuple[str, str]:
+    if "/" in ref:
+        namespace, job_id = ref.split("/", 1)
+        if namespace and job_id:
+            return namespace, job_id
+    return default_namespace, ref
+
+
+def find_next_link(link_header: Any) -> str | None:
+    if not link_header:
+        return None
+    values = link_header.get_all("Link") if hasattr(link_header, "get_all") else [str(link_header)]
+    if not values:
+        return None
+    for value in values:
+        for part in value.split(","):
+            part = part.strip()
+            if 'rel="next"' not in part and "rel=next" not in part:
+                continue
+            if part.startswith("<") and ">" in part:
+                return part[1 : part.index(">")]
+    return None
+
+
+def iter_jobs(
+    gw: Gateway,
+    namespace: str,
+    *,
+    statuses: list[str] | None = None,
+    labels: dict[str, str] | None = None,
+    limit: int = 0,
+):
+    params: list[tuple[str, Any]] = []
+    for status in statuses or []:
+        params.append(("stage", status.upper()))
+    for key, value in (labels or {}).items():
+        params.append(("label", f"{key}={value}"))
+
+    next_path: str | None = f"/api/jobs/{quote_seg(namespace)}"
+    next_params: list[tuple[str, Any]] | None = params
+    yielded = 0
+    while next_path is not None:
+        data, headers = gw.request("GET", next_path, params=next_params)
+        if not isinstance(data, list):
+            raise CliError("Unexpected response while listing jobs")
+        for job in data:
+            yield job
+            yielded += 1
+            if limit > 0 and yielded >= limit:
+                return
+        next_link = find_next_link(headers)
+        if not next_link:
+            return
+        parsed = urllib.parse.urlparse(next_link)
+        next_path = parsed.path or next_path
+        next_params = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        if "/api/jobs" not in next_path:
+            raise CliError(f"Refusing pagination link outside the jobs API: {next_link}")
+
+
+def build_job_spec(args: argparse.Namespace, command: list[str]) -> dict[str, Any]:
+    labels = parse_kv(getattr(args, "label", None), "label")
+    name = getattr(args, "name", None)
+    if name is not None:
+        if "name" in labels:
+            raise CliError("--name and --label name=... cannot both be provided")
+        labels["name"] = name
+
+    spec: dict[str, Any] = {
+        "command": command,
+        "arguments": [],
+        "environment": parse_kv(getattr(args, "env", None), "env"),
+        "flavor": getattr(args, "flavor", None) or "cpu-basic",
+    }
+    secrets = parse_kv(getattr(args, "secret", None), "secret")
+    if secrets:
+        spec["secrets"] = secrets
+    timeout = getattr(args, "timeout", None)
+    if timeout:
+        spec["timeoutSeconds"] = parse_duration_seconds(timeout)
+    if labels:
+        spec["labels"] = labels
+    volumes = [parse_volume(v) for v in getattr(args, "volume", None) or []]
+    if volumes:
+        spec["volumes"] = volumes
+    expose = getattr(args, "expose", None) or []
+    if expose:
+        spec["expose"] = {"ports": expose}
+    if getattr(args, "ssh", False):
+        spec["ssh"] = {"enabled": True}
+
+    image = args.image
+    for prefix in SPACE_IMAGE_PREFIXES:
+        if image.startswith(prefix):
+            spec["spaceId"] = image[len(prefix) :]
+            break
+    else:
+        spec["dockerImage"] = image
+    return spec
+
+
+def stage_of(job: dict[str, Any]) -> str:
+    status = job.get("status") or {}
+    return str(status.get("stage") or "UNKNOWN")
+
+
+def job_name(job: dict[str, Any]) -> str:
+    labels = job.get("labels") or {}
+    return str(labels.get("name") or "")
+
+
+def fmt_time(value: Any) -> str:
+    if not value:
+        return "--"
+    return str(value)[:19].replace("T", " ")
+
+
+def fmt_duration(seconds: Any) -> str:
+    if seconds is None:
+        return "--"
+    try:
+        seconds = int(seconds)
+    except (TypeError, ValueError):
+        return "--"
+    if seconds < 60:
+        return f"{seconds}s"
+    minutes, secs = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes}m{secs:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h{minutes:02d}m"
+
+
+def print_table(headers: list[str], rows: list[list[str]]) -> None:
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for idx, cell in enumerate(row):
+            widths[idx] = max(widths[idx], len(str(cell)))
+    def line(cells: list[str]) -> str:
+        return "  ".join(str(c).ljust(widths[i]) for i, c in enumerate(cells)).rstrip()
+    print(line(headers))
+    print("  ".join("-" * w for w in widths))
+    for row in rows:
+        print(line(row))
+
+
+def cmd_hardware(args: argparse.Namespace) -> int:
+    gw = Gateway(discover_gateway(args.gateway))
+    hardware = gw.get_json("/api/jobs/hardware")
+    if args.json:
+        jdump(hardware)
+        return 0
+    rows = []
+    for hw in hardware:
+        accel = hw.get("accelerator")
+        accel_text = "--"
+        if isinstance(accel, dict):
+            accel_text = f"{accel.get('model', '')} x{accel.get('quantity', '')} ({accel.get('vram', '')})"
+        price = hw.get("unitCostUSD")
+        rows.append([
+            str(hw.get("name", "")),
+            str(hw.get("cpu", "")),
+            str(hw.get("ram", "")),
+            accel_text,
+            f"${price}/min" if price is not None else "--",
+            str(hw.get("availability", "")),
+        ])
+    print_table(["FLAVOR", "CPU", "RAM", "ACCELERATOR", "PRICE", "AVAILABILITY"], rows)
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    path_parts = [args.image] + list(args.command)
+    if len(path_parts) < 2:
+        raise CliError("Usage: hf-jobs run [options] IMAGE COMMAND [ARGS...]")
+    image, command = path_parts[0], path_parts[1:]
+    args.image = image
+    gw = Gateway(discover_gateway(args.gateway))
+    namespace = get_namespace(gw, args.namespace)
+    spec = build_job_spec(args, command)
+    job = gw.request("POST", f"/api/jobs/{quote_seg(namespace)}", body=spec)[0]
+    if not isinstance(job, dict) or not job.get("id"):
+        raise CliError(f"Unexpected job creation response: {job!r}")
+
+    if args.json and not args.follow:
+        jdump(job)
+        return 0
+    job_id = job["id"]
+    owner = (job.get("owner") or {}).get("name") or namespace
+    url = job.get("url") or f"https://huggingface.co/jobs/{owner}/{job_id}"
+    print(f"Job started: {owner}/{job_id}")
+    print(f"URL: {url}")
+    if args.json:
+        jdump(job)
+    if not args.follow:
+        print(f"Follow logs: hf-jobs logs -f {job_id}")
+        return 0
+
+    stream_logs(gw, namespace, job_id, follow=True, tail=None)
+    final = wait_for_jobs(gw, namespace, [job_id], timeout=None, poll_interval=2.0)
+    final_job = final[0]
+    stage = stage_of(final_job)
+    message = ((final_job.get("status") or {}).get("message")) or ""
+    print(f"Job {job_id} finished with stage {stage}" + (f": {message}" if message else ""))
+    return 0 if stage == "COMPLETED" else 1
+
+
+def cmd_ps(args: argparse.Namespace) -> int:
+    if args.all and args.status:
+        raise CliError("--all cannot be combined with --status")
+    statuses: list[str] = []
+    for value in args.status or []:
+        statuses.extend(part.strip().lower() for part in value.split(",") if part.strip())
+    if not statuses and not args.all:
+        statuses = ["running", "scheduling"]
+    labels = parse_kv(args.label, "label")
+    if args.name:
+        if "name" in labels:
+            raise CliError("--name and --label name=... cannot both be provided")
+        labels["name"] = args.name
+
+    gw = Gateway(discover_gateway(args.gateway))
+    namespace = get_namespace(gw, args.namespace)
+    limit = args.limit if args.limit is not None else 100
+    jobs = list(iter_jobs(gw, namespace, statuses=statuses or None, labels=labels or None, limit=limit))
+    if args.json:
+        jdump(jobs)
+        return 0
+    if not jobs:
+        if labels or args.status or args.name:
+            print("No jobs matched the filters")
+        elif args.all:
+            print("No jobs found")
+        else:
+            print("No running jobs. Use --all to include finished and failed jobs.")
+        return 0
+    rows = []
+    for job in jobs:
+        image = job.get("dockerImage") or job.get("spaceId") or "--"
+        command = " ".join(job.get("command") or []) or "--"
+        durations = job.get("durations") or {}
+        runtime = fmt_duration(durations.get("runningSecs", durations.get("running_secs")))
+        rows.append([
+            str(job.get("id", "")),
+            job_name(job) or "--",
+            str(image),
+            command,
+            fmt_time(job.get("createdAt") or job.get("created_at")),
+            stage_of(job),
+            runtime,
+        ])
+    print_table(["JOB ID", "NAME", "IMAGE/SPACE", "COMMAND", "CREATED", "STATUS", "RUNTIME"], rows)
+    return 0
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    gw = Gateway(discover_gateway(args.gateway))
+    namespace = get_namespace(gw, args.namespace)
+    ns, job_id = parse_job_ref(args.job_id, namespace)
+    job = gw.get_json(f"/api/jobs/{quote_seg(ns)}/{quote_seg(job_id)}")
+    if args.json:
+        jdump(job)
+        return 0
+    status = job.get("status") or {}
+    print(f"ID:         {job.get('id')}")
+    print(f"Owner:      {(job.get('owner') or {}).get('name')}")
+    print(f"Stage:      {status.get('stage')}")
+    if status.get("message"):
+        print(f"Message:    {status.get('message')}")
+    print(f"Image:      {job.get('dockerImage') or job.get('spaceId') or '--'}")
+    print(f"Command:    {' '.join(job.get('command') or [])}")
+    print(f"Flavor:     {job.get('flavor')}")
+    print(f"Labels:     {json.dumps(job.get('labels') or {})}")
+    print(f"Created:    {job.get('createdAt') or job.get('created_at') or '--'}")
+    print(f"Started:    {job.get('startedAt') or job.get('started_at') or '--'}")
+    print(f"Finished:   {job.get('finishedAt') or job.get('finished_at') or '--'}")
+    print(f"URL:        {job.get('url') or '--'}")
+    return 0
+
+
+def _open_sse(gw: Gateway, path: str, *, params: list[tuple[str, Any]] | None, timeout: float):
+    url = gw.build_url(path, params)
+    req = urllib.request.Request(url, headers={"Accept": "text/event-stream"})
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        raise CliError(_format_http_error(exc.code, exc.read())) from exc
+    except urllib.error.URLError as exc:
+        raise CliError(f"Gateway request failed for {path}: {exc.reason}") from exc
+
+
+def _iter_sse_events(resp):
+    while True:
+        try:
+            raw = resp.readline()
+        except (TimeoutError, socket.timeout):
+            return
+        except Exception as exc:  # e.g. IncompleteRead when upstream ends cleanly
+            if exc.__class__.__name__ in ("IncompleteRead", "RemoteDisconnected"):
+                return
+            raise
+        if not raw:
+            return
+        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        if line.startswith("data: {"):
+            try:
+                yield json.loads(line[len("data: "):])
+            except json.JSONDecodeError:
+                continue
+
+
+def stream_logs(
+    gw: Gateway,
+    namespace: str,
+    job_id: str,
+    *,
+    follow: bool,
+    tail: int | None,
+    json_output: bool = False,
+) -> None:
+    params: list[tuple[str, Any]] = []
+    if tail is not None:
+        params.append(("tail", tail))
+    resp = _open_sse(
+        gw,
+        f"/api/jobs/{quote_seg(namespace)}/{quote_seg(job_id)}/logs",
+        params=params or None,
+        timeout=40.0 if follow else 5.0,
+    )
+    try:
+        for event in _iter_sse_events(resp):
+            data = event.get("data", "") if isinstance(event, dict) else str(event)
+            if not isinstance(data, str):
+                data = json.dumps(data)
+            if data.startswith("===== Job started"):
+                continue
+            if json_output:
+                print(json.dumps(event, ensure_ascii=False))
+            else:
+                print(data, end="" if data.endswith("\n") else "\n")
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+
+def cmd_logs(args: argparse.Namespace) -> int:
+    gw = Gateway(discover_gateway(args.gateway))
+    namespace = get_namespace(gw, args.namespace)
+    ns, job_id = parse_job_ref(args.job_id, namespace)
+    stream_logs(gw, ns, job_id, follow=args.follow, tail=args.tail, json_output=args.json)
+    if args.follow and not args.json:
+        print("Log stream ended. Run `hf-jobs inspect JOB_ID` to check the final stage.")
+    return 0
+
+
+def fetch_metrics_once(gw: Gateway, namespace: str, job_id: str) -> dict[str, Any]:
+    resp = _open_sse(
+        gw,
+        f"/api/jobs/{quote_seg(namespace)}/{quote_seg(job_id)}/metrics",
+        params=None,
+        timeout=10.0,
+    )
+    try:
+        for event in _iter_sse_events(resp):
+            if isinstance(event, dict):
+                return event
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+    raise CliError(f"No metrics event available for job {job_id} (it may not be running)")
+
+
+def _fmt_bytes(value: Any) -> str:
+    try:
+        amount = float(value)
+    except (TypeError, ValueError):
+        return "--"
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if amount < 1024 or unit == "TB":
+            return f"{amount:.1f}{unit}"
+        amount /= 1024
+    return "--"
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    gw = Gateway(discover_gateway(args.gateway))
+    namespace = get_namespace(gw, args.namespace)
+    if args.job_ids:
+        refs = [parse_job_ref(ref, namespace) for ref in args.job_ids]
+    else:
+        active = list(iter_jobs(gw, namespace, statuses=["running", "updating"], limit=0))
+        refs = [(namespace, job["id"]) for job in active]
+        if not refs:
+            if args.json:
+                jdump([])
+            else:
+                print("No running jobs found")
+            return 0
+
+    results = []
+    for ns, job_id in refs:
+        metrics = fetch_metrics_once(gw, ns, job_id)
+        results.append({"job_id": job_id, "metrics": metrics})
+    if args.json:
+        jdump(results)
+        return 0
+    rows = []
+    for item in results:
+        m = item["metrics"]
+        cpu_pct = m.get("cpu_usage_pct")
+        cores = round(float(m.get("cpu_millicores", 0)) / 1000.0, 1)
+        mem_used = m.get("memory_used_bytes") or 0
+        mem_total = m.get("memory_total_bytes") or 0
+        mem_pct = round(100.0 * mem_used / mem_total, 2) if mem_total else 0
+        net = f"{_fmt_bytes(m.get('rx_bps'))}ps / {_fmt_bytes(m.get('tx_bps'))}ps"
+        gpus = m.get("gpus") or {}
+        if isinstance(gpus, dict) and gpus:
+            for gid, gpu in sorted(gpus.items()):
+                gpct = gpu.get("utilization")
+                gm_used = gpu.get("memory_used_bytes") or 0
+                gm_total = gpu.get("memory_total_bytes") or 0
+                gm_pct = round(100.0 * gm_used / gm_total, 2) if gm_total else 0
+                rows.append([
+                    item["job_id"], f"{cpu_pct}%", str(cores), f"{mem_pct}%",
+                    f"{_fmt_bytes(mem_used)} / {_fmt_bytes(mem_total)}", net,
+                    f"{gpct}%", f"{gm_pct}%", f"{_fmt_bytes(gm_used)} / {_fmt_bytes(gm_total)}",
+                ])
+        else:
+            rows.append([
+                item["job_id"], f"{cpu_pct}%", str(cores), f"{mem_pct}%",
+                f"{_fmt_bytes(mem_used)} / {_fmt_bytes(mem_total)}", net,
+                "--", "--", "--",
+            ])
+    print_table(["JOB ID", "CPU %", "CPUS", "MEM %", "MEM USAGE", "NET I/O", "GPU %", "GPU MEM %", "GPU USAGE"], rows)
+    return 0
+
+
+def wait_for_jobs(
+    gw: Gateway,
+    namespace: str,
+    job_ids: list[str],
+    *,
+    timeout: float | None,
+    poll_interval: float,
+) -> list[dict[str, Any]]:
+    deadline = time.monotonic() + timeout if timeout is not None else None
+    pending = list(job_ids)
+    last: dict[str, dict[str, Any]] = {}
+    while pending:
+        for job_id in list(pending):
+            job = gw.get_json(f"/api/jobs/{quote_seg(namespace)}/{quote_seg(job_id)}")
+            last[job_id] = job
+            if stage_of(job) in TERMINAL_STAGES:
+                pending.remove(job_id)
+        if not pending:
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            raise CliError(
+                "Timed out waiting for jobs: " + ", ".join(pending)
+            )
+        time.sleep(poll_interval)
+    return [last[job_id] for job_id in job_ids]
+
+
+def cmd_wait(args: argparse.Namespace) -> int:
+    gw = Gateway(discover_gateway(args.gateway))
+    namespace = get_namespace(gw, args.namespace)
+    refs = [parse_job_ref(ref, namespace) for ref in args.job_ids]
+    namespaces = {ns for ns, _ in refs}
+    if len(namespaces) > 1:
+        raise CliError("All jobs passed to wait must use the same namespace")
+    ns = refs[0][0]
+    timeout = parse_duration_seconds(args.timeout) if args.timeout else None
+    jobs = wait_for_jobs(
+        gw, ns, [jid for _, jid in refs], timeout=timeout, poll_interval=args.poll_interval
+    )
+    if args.json:
+        jdump(jobs)
+    else:
+        for job in jobs:
+            stage = stage_of(job)
+            message = ((job.get("status") or {}).get("message")) or ""
+            print(f"{job.get('id')} {stage}" + (f": {message}" if message else ""))
+    return 0 if all(stage_of(job) == "COMPLETED" for job in jobs) else 1
+
+
+def cmd_cancel(args: argparse.Namespace) -> int:
+    gw = Gateway(discover_gateway(args.gateway))
+    namespace = get_namespace(gw, args.namespace)
+    ns, job_id = parse_job_ref(args.job_id, namespace)
+    data, _ = gw.request("POST", f"/api/jobs/{quote_seg(ns)}/{quote_seg(job_id)}/cancel")
+    if args.json:
+        jdump(data if data is not None else {"cancelled": job_id})
+    else:
+        print(f"Cancelled job {ns}/{job_id}")
+    return 0
+
+
+def cmd_labels(args: argparse.Namespace) -> int:
+    labels = parse_kv(args.label, "label")
+    if args.name is not None:
+        if "name" in labels:
+            raise CliError("--name and --label name=... cannot both be provided")
+        labels["name"] = args.name
+    if not labels:
+        raise CliError("Provide at least one --label or --name")
+    gw = Gateway(discover_gateway(args.gateway))
+    namespace = get_namespace(gw, args.namespace)
+    ns, job_id = parse_job_ref(args.job_id, namespace)
+    job = gw.request(
+        "PUT",
+        f"/api/jobs/{quote_seg(ns)}/{quote_seg(job_id)}/labels",
+        body={"labels": labels},
+    )[0]
+    if args.json:
+        jdump(job)
+    else:
+        print(f"Updated labels on {ns}/{job_id}: {json.dumps(labels)}")
+    return 0
+
+
+def build_scheduled_body(args: argparse.Namespace) -> dict[str, Any]:
+    if not getattr(args, "schedule", None):
+        raise CliError("--schedule is required")
+    image_and_cmd = [args.image] + list(args.command)
+    if len(image_and_cmd) < 2:
+        raise CliError("Usage: hf-jobs scheduled create [options] IMAGE COMMAND [ARGS...]")
+    args.image = image_and_cmd[0]
+    spec = build_job_spec(args, image_and_cmd[1:])
+    body: dict[str, Any] = {"jobSpec": spec, "schedule": args.schedule}
+    if args.concurrency is not None:
+        body["concurrency"] = args.concurrency
+    if args.suspend is not None:
+        body["suspend"] = args.suspend
+    return body
+
+
+def cmd_scheduled_create(args: argparse.Namespace) -> int:
+    gw = Gateway(discover_gateway(args.gateway))
+    namespace = get_namespace(gw, args.namespace)
+    body = build_scheduled_body(args)
+    scheduled = gw.request(
+        "POST", f"/api/scheduled-jobs/{quote_seg(namespace)}", body=body
+    )[0]
+    if args.json:
+        jdump(scheduled)
+    else:
+        print(f"Scheduled job created: {namespace}/{scheduled.get('id')}")
+        print(f"Schedule: {scheduled.get('schedule')}")
+    return 0
+
+
+def cmd_scheduled_list(args: argparse.Namespace) -> int:
+    gw = Gateway(discover_gateway(args.gateway))
+    namespace = get_namespace(gw, args.namespace)
+    items = gw.get_json(f"/api/scheduled-jobs/{quote_seg(namespace)}")
+    if args.json:
+        jdump(items)
+        return 0
+    if not items:
+        print("No scheduled jobs")
+        return 0
+    rows = []
+    for item in items:
+        spec = item.get("jobSpec") or item.get("job_spec") or {}
+        command = " ".join(spec.get("command") or []) or "--"
+        rows.append([
+            str(item.get("id", "")),
+            str(item.get("schedule", "")),
+            str(bool(item.get("suspend", False))),
+            str(item.get("concurrency", "")),
+            command,
+        ])
+    print_table(["SCHEDULED ID", "SCHEDULE", "SUSPENDED", "CONCURRENT", "COMMAND"], rows)
+    return 0
+
+
+def cmd_scheduled_simple(args: argparse.Namespace) -> int:
+    gw = Gateway(discover_gateway(args.gateway))
+    namespace = get_namespace(gw, args.namespace)
+    sid = quote_seg(args.scheduled_id)
+    base_path = f"/api/scheduled-jobs/{quote_seg(namespace)}/{sid}"
+    action = args.scheduled_action
+    if action == "inspect":
+        data = gw.get_json(base_path)
+    elif action == "delete":
+        data = gw.request("DELETE", base_path)[0]
+    elif action in ("suspend", "resume", "run"):
+        suffix = {"suspend": "/suspend", "resume": "/resume", "run": "/run"}[action]
+        data = gw.request("POST", base_path + suffix)[0]
+    elif action == "labels":
+        labels = parse_kv(args.label, "label")
+        if args.name is not None:
+            labels["name"] = args.name
+        if not labels:
+            raise CliError("Provide at least one --label or --name")
+        data = gw.request("PUT", base_path + "/labels", body={"labels": labels})[0]
+    else:
+        raise CliError(f"Unsupported action '{action}'")
+    if args.json:
+        jdump(data if data is not None else {"ok": True})
+    else:
+        if action == "inspect":
+            print(f"ID:       {data.get('id')}")
+            print(f"Schedule: {data.get('schedule')}")
+            print(f"Suspended:{data.get('suspend')}")
+            print(f"Owner:    {(data.get('owner') or {}).get('name')}")
+        elif action == "run":
+            print(f"Triggered scheduled job {args.scheduled_id}: job {data.get('id')}")
+        elif action == "delete":
+            print(f"Deleted scheduled job {args.scheduled_id}")
+        else:
+            print(f"{action} ok for scheduled job {args.scheduled_id}")
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    gw = Gateway(discover_gateway(args.gateway))
+    who = gw.get_json("/api/whoami-v2")
+    namespace = get_namespace(gw, args.namespace)
+    hardware = gw.get_json("/api/jobs/hardware")
+    result = {
+        "gateway_base_url": gw.base,
+        "connector": CONNECTOR_NAME,
+        "namespace": namespace,
+        "user_type": who.get("type") if isinstance(who, dict) else None,
+        "hardware_count": len(hardware) if isinstance(hardware, list) else None,
+        "status": "ok",
+    }
+    if args.json:
+        jdump(result)
+    else:
+        print(f"Gateway:   {gw.base}")
+        print(f"Connector: {CONNECTOR_NAME}")
+        print(f"Namespace: {namespace}")
+        print(f"Hardware flavors: {result['hardware_count']}")
+        print("Status: ok")
+    return 0
+
+
+def add_common(parser: argparse.ArgumentParser, *, top: bool) -> None:
+    default = None if top else argparse.SUPPRESS
+    parser.add_argument("--json", action="store_true", default=(False if top else argparse.SUPPRESS),
+                        help="Print JSON output")
+    parser.add_argument("--gateway", default=default,
+                        help="Gateway base URL (default: discover via /v1/gateway/list)")
+    parser.add_argument("--namespace", default=default,
+                        help="Hugging Face namespace (default: /api/whoami-v2)")
+
+
+def add_run_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--flavor", default="cpu-basic", help="Hardware flavor (default cpu-basic)")
+    parser.add_argument("--timeout", help="Max runtime, e.g. 300, 5m, 1h")
+    parser.add_argument("--name", help="Job name (stored as name label)")
+    parser.add_argument("-l", "--label", action="append", metavar="KEY=VALUE", help="Job label; repeatable")
+    parser.add_argument("-e", "--env", action="append", metavar="KEY=VALUE", help="Environment variable; repeatable")
+    parser.add_argument("-s", "--secret", action="append", metavar="NAME=VALUE",
+                        help="Secret env var value; repeatable (value is sent to the Hub API)")
+    parser.add_argument("-v", "--volume", action="append", metavar="TYPE:SOURCE:MOUNT[:ro]",
+                        help="Volume mount, e.g. dataset:org/data:/data:ro; repeatable")
+    parser.add_argument("--expose", action="append", type=int, metavar="PORT", help="Expose container port")
+    parser.add_argument("--ssh", action="store_true", help="Enable SSH access to the job")
+    parser.add_argument("image", help="Docker image or hf.co/spaces/... image")
+    parser.add_argument("command", nargs=argparse.REMAINDER, help="Command and arguments to run")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="hf-jobs",
+        description="Interact with Hugging Face Jobs through the Fly.io Sprites connector.",
+    )
+    add_common(parser, top=True)
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p = sub.add_parser("doctor", help="Verify connector discovery, auth, and hardware access")
+    add_common(p, top=False)
+    p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("hardware", help="List available hardware flavors and prices")
+    add_common(p, top=False)
+    p.set_defaults(func=cmd_hardware)
+
+    p = sub.add_parser("run", help="Submit a job (prints ID and URL; use --follow to stream)")
+    add_common(p, top=False)
+    add_run_options(p)
+    p.add_argument("--follow", action="store_true", help="Stream logs and wait for completion")
+    p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("ps", aliases=["ls", "list"], help="List jobs")
+    add_common(p, top=False)
+    p.add_argument("-a", "--all", action="store_true", help="Show all statuses")
+    p.add_argument("--status", action="append", help="Status filter, comma-separated or repeated")
+    p.add_argument("-l", "--label", action="append", metavar="KEY=VALUE", help="Label filter; repeatable")
+    p.add_argument("--name", help="Name filter (label name=NAME)")
+    p.add_argument("--limit", type=int, default=100, help="Max jobs to print; 0 means all (default 100)")
+    p.set_defaults(func=cmd_ps)
+
+    p = sub.add_parser("inspect", help="Inspect one job")
+    add_common(p, top=False)
+    p.add_argument("job_id", help="JOB_ID or NAMESPACE/JOB_ID")
+    p.set_defaults(func=cmd_inspect)
+
+    p = sub.add_parser("logs", help="Print or stream job logs")
+    add_common(p, top=False)
+    p.add_argument("job_id", help="JOB_ID or NAMESPACE/JOB_ID")
+    p.add_argument("-f", "--follow", action="store_true", help="Stream logs as the job runs")
+    p.add_argument("-n", "--tail", type=int, help="Show only the last N lines")
+    p.set_defaults(func=cmd_logs)
+
+    p = sub.add_parser("stats", help="Show CPU/GPU/memory/network metrics for running jobs")
+    add_common(p, top=False)
+    p.add_argument("job_ids", nargs="*", help="Job IDs (default: all running jobs)")
+    p.set_defaults(func=cmd_stats)
+
+    p = sub.add_parser("wait", help="Wait until jobs reach a terminal stage")
+    add_common(p, top=False)
+    p.add_argument("job_ids", nargs="+", help="Job IDs")
+    p.add_argument("--timeout", help="Maximum wait, e.g. 30m")
+    p.add_argument("--poll-interval", type=float, default=2.0, help="Seconds between polls")
+    p.set_defaults(func=cmd_wait)
+
+    p = sub.add_parser("cancel", help="Cancel a job")
+    add_common(p, top=False)
+    p.add_argument("job_id", help="JOB_ID or NAMESPACE/JOB_ID")
+    p.set_defaults(func=cmd_cancel)
+
+    p = sub.add_parser("labels", help="Replace a job's labels")
+    add_common(p, top=False)
+    p.add_argument("job_id", help="JOB_ID or NAMESPACE/JOB_ID")
+    p.add_argument("-l", "--label", action="append", metavar="KEY=VALUE")
+    p.add_argument("--name", help="Shortcut for --label name=NAME")
+    p.set_defaults(func=cmd_labels)
+
+    sched = sub.add_parser("scheduled", help="Manage scheduled jobs")
+    sched_sub = sched.add_subparsers(dest="scheduled_action", required=True)
+
+    sp = sched_sub.add_parser("create", help="Create a scheduled job")
+    add_common(sp, top=False)
+    add_run_options(sp)
+    sp.add_argument("--schedule", required=True, help="@hourly, @daily, or cron expression")
+    sp.add_argument("--concurrency", action=argparse.BooleanOptionalAction, default=None)
+    sp.add_argument("--suspend", action=argparse.BooleanOptionalAction, default=None)
+    sp.set_defaults(func=cmd_scheduled_create)
+
+    sp = sched_sub.add_parser("ls", aliases=["list", "ps"], help="List scheduled jobs")
+    add_common(sp, top=False)
+    sp.set_defaults(func=cmd_scheduled_list)
+
+    for action, help_text in [
+        ("inspect", "Inspect a scheduled job"),
+        ("delete", "Delete a scheduled job"),
+        ("suspend", "Pause a scheduled job"),
+        ("resume", "Resume a scheduled job"),
+        ("run", "Trigger a scheduled job immediately"),
+    ]:
+        sp = sched_sub.add_parser(action, help=help_text)
+        add_common(sp, top=False)
+        sp.add_argument("scheduled_id")
+        sp.set_defaults(func=cmd_scheduled_simple, scheduled_action=action)
+
+    sp = sched_sub.add_parser("labels", help="Replace labels on a scheduled job")
+    add_common(sp, top=False)
+    sp.add_argument("scheduled_id")
+    sp.add_argument("-l", "--label", action="append", metavar="KEY=VALUE")
+    sp.add_argument("--name", help="Shortcut for --label name=NAME")
+    sp.set_defaults(func=cmd_scheduled_simple, scheduled_action="labels")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    # Subparser defaults with SUPPRESS leave top-level values intact; fill missing ones.
+    for attr, default in (("json", False), ("gateway", None), ("namespace", None)):
+        if not hasattr(args, attr):
+            setattr(args, attr, default)
+    try:
+        return args.func(args)
+    except CliError as exc:
+        if getattr(args, "json", False):
+            jdump({"error": str(exc)})
+        else:
+            print(f"hf-jobs: error: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("hf-jobs: interrupted", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
